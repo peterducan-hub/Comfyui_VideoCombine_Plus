@@ -1,5 +1,9 @@
 # Video Combine Plus for ComfyUI
 
+Update 19-05-2026
+- Bug´s Fix
+- Load | Render the preview video speed up increase, now much faster using GPU.
+
 Node Similar to the original videocombine but where I add some adittional features:
 
 - Control the sound volume,
