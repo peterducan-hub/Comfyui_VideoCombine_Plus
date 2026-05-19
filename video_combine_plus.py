@@ -110,87 +110,295 @@ def extract_audio_to_wav(audio, tmp_dir):
     return None
 
 
-def frames_to_video(frames, fps, output_path, audio_path=None, volume=1.0, fmt="mp4", pingpong=False):
+def _encoder_args(encoder):
+    """
+    Return codec-only CLI args for a given GPU encoder.
+    Uses conservative presets compatible with all driver/SDK versions.
+    Pixel-format filter is added separately by the caller.
+    """
+    if encoder == "h264_nvenc":
+        # -preset medium + -rc:v vbr_hq works on all NVENC SDK versions (4+).
+        # Avoid p-presets (p1-p7): require NVENC SDK 11+ / driver 471+.
+        return ["-c:v", encoder, "-preset", "medium",
+                "-rc:v", "vbr_hq", "-cq:v", "19", "-b:v", "0"]
+    elif encoder == "h264_amf":
+        return ["-c:v", encoder, "-quality", "balanced",
+                "-rc", "cqp", "-qp_i", "19", "-qp_p", "21"]
+    elif encoder == "h264_qsv":
+        return ["-c:v", encoder, "-preset", "medium",
+                "-global_quality", "19", "-look_ahead", "1"]
+    elif encoder == "h264_videotoolbox":
+        return ["-c:v", encoder, "-q:v", "50"]
+    return None
+
+
+def _gpu_candidates():
+    """Return GPU encoder names compiled into this ffmpeg build, in priority order."""
+    if not FFMPEG:
+        return []
+    try:
+        r = subprocess.run([FFMPEG, "-hide_banner", "-encoders"],
+                           capture_output=True, text=True, timeout=10)
+        compiled = r.stdout
+    except Exception:
+        return []
+    order = ["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox"]
+    return [e for e in order if e in compiled]
+
+
+# Lazy GPU state — set on first real encode attempt, not at startup
+_GPU_ENCODER = None          # confirmed working encoder, or "libx264"
+_GPU_REMAINING = None        # candidates not yet tried (None = not initialised)
+
+
+def _get_encoder():
+    """Return the cached encoder name, or None if discovery hasn't run yet."""
+    return _GPU_ENCODER
+
+
+def _send_progress(node_id, value, max_value, text=""):
+    """Send a progress update to the ComfyUI frontend via PromptServer."""
+    try:
+        from server import PromptServer
+        PromptServer.instance.send_sync("vcp_progress", {
+            "node": str(node_id),
+            "value": value,
+            "max": max_value,
+            "text": text,
+        })
+    except Exception:
+        pass
+
+
+
+
+def frames_to_video(frames, fps, output_path, audio_path=None, volume=1.0, fmt="mp4",
+                    pingpong=False, node_id=None):
     if not FFMPEG:
         raise RuntimeError("ffmpeg not found. Install ffmpeg and make sure it is on your PATH.")
     if not PIL_AVAILABLE:
         raise RuntimeError("Pillow is required. Run: pip install Pillow")
 
-    tmp_dir = tempfile.mkdtemp()
-    try:
-        saved = []
-        for i, frame in enumerate(frames):
-            arr = np.array(frame)
-            if arr.dtype != np.uint8:
-                arr = (arr * 255).clip(0, 255).astype(np.uint8)
-            if arr.ndim == 2:
-                arr = np.stack([arr] * 3, axis=-1)
-            img = Image.fromarray(arr)
-            p = os.path.join(tmp_dir, f"frame_{i:06d}.png")
-            img.save(p)
-            saved.append(p)
+    # ── Build frame list (apply pingpong if needed) ───────────────────────────
+    if hasattr(frames, "cpu"):
+        frames_np = frames.cpu().numpy()
+    else:
+        frames_np = np.asarray(frames)
 
-        if pingpong and len(saved) > 2:
-            ping_frames = saved + list(reversed(saved[1:-1]))
-            for new_i, src in enumerate(ping_frames):
-                dst = os.path.join(tmp_dir, f"seq_{new_i:06d}.png")
-                shutil.copy(src, dst)
-            pattern = os.path.join(tmp_dir, "seq_%06d.png")
-        else:
-            pattern = os.path.join(tmp_dir, "frame_%06d.png")
+    total_frames = len(frames_np)
 
-        cmd = [FFMPEG, "-y", "-framerate", str(fps), "-i", pattern]
+    if pingpong and total_frames > 2:
+        frames_np = np.concatenate(
+            [frames_np, frames_np[-2:0:-1]], axis=0
+        )
 
-        has_audio = audio_path and os.path.isfile(audio_path)
-        # GIF doesn't carry audio; pick the right audio codec per container
-        audio_supported = fmt != "gif"
+    total_encode_frames = len(frames_np)
+
+    # ── Lazy GPU encoder discovery + encode with automatic fallback ───────────
+    # We never pre-test encoders at startup (synthetic tests fail on Windows).
+    # Instead, we try each candidate on the first real encode and permanently
+    # cache the result.  If a GPU encoder fails mid-job we fall back to CPU.
+    global _GPU_ENCODER, _GPU_REMAINING
+
+    if _GPU_ENCODER is None and _GPU_REMAINING is None:
+        # First ever call — seed the candidate list
+        _GPU_REMAINING = _gpu_candidates()
+        if _GPU_REMAINING:
+            print(f"[VideoCombinePlus] GPU candidates: {_GPU_REMAINING}")
+
+    def _try_encode(encoder):
+        """Run the full ffmpeg encode with the given encoder. Returns True on success."""
+        nonlocal node_id
+
+        is_gpu    = encoder != "libx264"
+        enc_label = f"GPU ({encoder})" if is_gpu else "CPU (libx264)"
+        gpu_vf    = "scale=iw:ih,format=yuv420p" if is_gpu else None
+
+        if node_id:
+            _send_progress(node_id, 0, total_encode_frames,
+                           f"Encoding… 0/{total_encode_frames} [{enc_label}]")
+        print(f"[VideoCombinePlus] Encoding {total_encode_frames} frames [{enc_label}]")
+
+        first = frames_np[0]
+        if first.dtype != np.uint8:
+            first = (first * 255).clip(0, 255).astype(np.uint8)
+        h, w = first.shape[:2]
+
+        cmd = [
+            FFMPEG, "-y",
+            "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
+            "-i", "pipe:0",
+        ]
+
         if has_audio and audio_supported:
             cmd += ["-i", audio_path]
 
         if fmt == "gif":
-            cmd += [
-                "-vf",
-                "fps=15,scale=480:-1:flags=lanczos,"
-                "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-            ]
+            cmd += ["-vf", "fps=15,scale=480:-1:flags=lanczos,"
+                           "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"]
         elif fmt == "webm":
             cmd += ["-c:v", "libvpx-vp9", "-crf", "33", "-b:v", "0", "-pix_fmt", "yuv420p"]
-        elif fmt == "mov":
-            cmd += ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"]
+        elif fmt in ("mp4", "mov"):
+            if is_gpu:
+                cmd += _encoder_args(encoder)
+            else:
+                cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "faster",
+                        "-threads", "0", "-pix_fmt", "yuv420p"]
+            if fmt == "mp4":
+                cmd += ["-movflags", "+faststart"]
         elif fmt == "avi":
             cmd += ["-c:v", "mpeg4", "-q:v", "5", "-pix_fmt", "yuv420p"]
-        else:  # mp4
-            cmd += ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+        else:
+            cmd += ["-c:v", "libx264", "-crf", "18", "-preset", "faster",
+                    "-threads", "0", "-pix_fmt", "yuv420p"]
 
-        # Audio codec must match the container format
-        AUDIO_CODEC = {
-            "mp4":  ("aac",        "192k"),
-            "mov":  ("aac",        "192k"),
-            "avi":  ("libmp3lame", "192k"),
-            "webm": ("libopus",    "128k"),
-        }
-
+        # Audio + pixel-format filter graph
+        AUDIO_CODEC = {"mp4": ("aac","192k"), "mov": ("aac","192k"),
+                       "avi": ("libmp3lame","192k"), "webm": ("libopus","128k")}
         if has_audio and audio_supported:
             a_codec, a_bitrate = AUDIO_CODEC.get(fmt, ("aac", "192k"))
-            cmd += [
-                "-filter_complex", f"[1:a]volume={volume:.4f}[aout]",
-                "-map", "0:v",
-                "-map", "[aout]",
-                "-c:a", a_codec,
-                "-b:a", a_bitrate,
-                "-shortest",
-            ]
+            if gpu_vf and fmt not in ("gif", "webm", "avi"):
+                cmd += ["-filter_complex",
+                        f"[0:v]{gpu_vf}[vout];[1:a]volume={volume:.4f}[aout]",
+                        "-map", "[vout]", "-map", "[aout]"]
+            else:
+                cmd += ["-filter_complex", f"[1:a]volume={volume:.4f}[aout]",
+                        "-map", "0:v", "-map", "[aout]"]
+            cmd += ["-c:a", a_codec, "-b:a", a_bitrate, "-shortest"]
         else:
+            if gpu_vf and fmt not in ("gif", "webm", "avi"):
+                cmd += ["-vf", gpu_vf]
             cmd += ["-an"]
 
-        cmd.append(output_path)
+        tmp_dir = tempfile.mkdtemp()
+        progress_file = os.path.join(tmp_dir, "progress.txt")
+        cmd += ["-nostats", "-progress", progress_file, output_path]
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f"ffmpeg failed (code {result.returncode}):\n{result.stderr}")
+        popen_kw = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, bufsize=0)
+        if os.name == "nt":
+            popen_kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
 
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        proc = subprocess.Popen(cmd, **popen_kw)
+
+        import threading, time
+        feed_exc = [None]
+
+        def _feed():
+            try:
+                proc.stdin.write(raw_frames)
+            except Exception as e:
+                feed_exc[0] = e
+            finally:
+                try: proc.stdin.close()
+                except Exception: pass
+
+        feeder = threading.Thread(target=_feed, daemon=True)
+        feeder.start()
+
+        try:
+            last_reported = -1
+            while feeder.is_alive() or proc.poll() is None:
+                if node_id:
+                    encoded = _read_progress_file(progress_file)
+                    if encoded is not None and encoded != last_reported:
+                        last_reported = encoded
+                        _send_progress(node_id, encoded, total_encode_frames,
+                                       f"Encoding… {encoded}/{total_encode_frames} [{enc_label}]")
+                time.sleep(0.25)
+
+            feeder.join()
+            stderr_out = proc.stderr.read()
+            proc.wait()
+
+            if proc.returncode != 0:
+                msg = stderr_out.decode("utf-8", errors="replace")
+                print(f"[VideoCombinePlus] ✗ {enc_label} failed (code {proc.returncode})")
+                # Print the most useful error line
+                bad_lines = [l.strip() for l in msg.splitlines()
+                             if any(x in l for x in ["error","Error","Invalid","Cannot","failed"])
+                             and "Conversion failed" not in l]
+                if bad_lines:
+                    print(f"[VideoCombinePlus]   reason: {bad_lines[-1]}")
+                return False
+
+            if node_id:
+                _send_progress(node_id, total_encode_frames, total_encode_frames,
+                               "Encoding complete ✓")
+            return True
+
+        except Exception:
+            proc.kill()
+            return False
+        finally:
+            try: proc.stdin.close()
+            except Exception: pass
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+
+
+    # ── Pre-convert all frames to a single RGB24 byte buffer ─────────────────
+    def _to_rgb24(arr):
+        if arr.dtype != np.uint8:
+            arr = (arr * 255).clip(0, 255).astype(np.uint8)
+        if arr.ndim == 2:
+            arr = np.stack([arr] * 3, axis=-1)
+        elif arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        elif not arr.flags["C_CONTIGUOUS"]:
+            arr = np.ascontiguousarray(arr)
+        return arr
+
+    raw_frames = b"".join(_to_rgb24(f).tobytes() for f in frames_np)
+
+    has_audio       = audio_path and os.path.isfile(audio_path)
+    audio_supported = fmt != "gif"
+
+    # ── Lazy encoder discovery: try GPU candidates, fall back to CPU ──────────
+    if _GPU_ENCODER is not None:
+        # Already confirmed — use it directly
+        if not _try_encode(_GPU_ENCODER):
+            raise RuntimeError(f"ffmpeg failed with confirmed encoder {_GPU_ENCODER}")
+    else:
+        # Work through remaining candidates; first success wins and gets cached
+        while _GPU_REMAINING:
+            candidate = _GPU_REMAINING.pop(0)
+            print(f"[VideoCombinePlus] Trying encoder: {candidate}…")
+            if _try_encode(candidate):
+                _GPU_ENCODER = candidate
+                print(f"[VideoCombinePlus] ✓ Encoder confirmed and cached: {candidate}")
+                return  # success
+            print(f"[VideoCombinePlus] ✗ {candidate} failed, trying next…")
+
+        # All GPU candidates exhausted (or none existed) — use CPU
+        if _GPU_ENCODER is None:
+            _GPU_ENCODER = "libx264"
+            print("[VideoCombinePlus] Using CPU encoder: libx264")
+        if not _try_encode("libx264"):
+            raise RuntimeError("ffmpeg CPU encoding failed — check your ffmpeg installation")
+
+
+def _read_progress_file(path):
+    """
+    Read ffmpeg's -progress output file and return the latest frame count, or None.
+    The file contains lines like 'frame=42\\n' written incrementally by ffmpeg.
+    """
+    try:
+        with open(path, "r", errors="replace") as f:
+            content = f.read()
+        # Find the last 'frame=' entry
+        last = None
+        for line in content.splitlines():
+            if line.startswith("frame="):
+                try:
+                    last = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+        return last
+    except Exception:
+        return None
 
 
 def save_metadata_png(frames, out_folder, base_name, counter, prompt, extra_pnginfo):
@@ -325,6 +533,7 @@ class VideoCombinePlus:
                 volume=volume,
                 fmt=format,
                 pingpong=pingpong,
+                node_id=unique_id,
             )
         finally:
             shutil.rmtree(tmp_audio_dir, ignore_errors=True)
