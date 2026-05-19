@@ -18,6 +18,9 @@ const FORMAT_MIME = {
   gif:  "image/gif",
 };
 
+// ── Per-filename blob URL cache so re-opens are instant (no re-download) ──────
+const BLOB_CACHE = new Map(); // filename → { blobUrl, mime }
+
 // ── SVG icon library ───────────────────────────────────────────────────────────
 const ICONS = {
   play: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`,
@@ -362,6 +365,79 @@ if (!document.getElementById(STYLE_ID)) {
       border-radius: 3px;
       background: transparent;
     }
+
+    /* ── Loading overlay ── */
+    .vcp-loading {
+      position: absolute;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      background: rgba(13, 17, 23, 0.82);
+      backdrop-filter: blur(4px);
+      z-index: 5;
+      pointer-events: none;
+      border-radius: inherit;
+    }
+
+    .vcp-loading.visible {
+      display: flex;
+    }
+
+    .vcp-loading-spinner {
+      width: 32px;
+      height: 32px;
+      border: 3px solid rgba(59, 130, 246, 0.18);
+      border-top-color: var(--vcp-accent2);
+      border-radius: 50%;
+      animation: vcp-spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes vcp-spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .vcp-loading-label {
+      font-size: 10px;
+      color: var(--vcp-text);
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+    }
+
+    .vcp-progress-track {
+      width: 140px;
+      height: 3px;
+      background: rgba(59, 130, 246, 0.15);
+      border-radius: 3px;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* Phase 2 — real fill bar (browser downloading/buffering) */
+    .vcp-progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--vcp-accent) 0%, var(--vcp-accent2) 100%);
+      border-radius: 3px;
+      transition: width 0.25s ease;
+    }
+
+    /* Phase 1 — indeterminate pulse (ffmpeg still rendering on the server) */
+    .vcp-progress-bar.indeterminate {
+      width: 40% !important;
+      position: absolute;
+      animation: vcp-indeterminate 1.4s ease-in-out infinite;
+      transition: none;
+    }
+
+    @keyframes vcp-indeterminate {
+      0%   { left: -40%; }
+      60%  { left: 100%; }
+      100% { left: 100%; }
+    }
   `;
   document.head.appendChild(style);
 }
@@ -445,6 +521,7 @@ function createPreviewWidget(node) {
   const video = document.createElement("video");
   video.playsInline = true;
   video.crossOrigin = "anonymous";
+  video.preload = "metadata";                  // start fetching metadata immediately
   video.style.cssText = "width:100%;height:100%;object-fit:contain;display:none;";
 
   const gifImg = document.createElement("img");
@@ -467,7 +544,16 @@ function createPreviewWidget(node) {
   // No-preview notice
   const noPreviewNotice = el("div", "vcp-no-preview");
 
-  videoWrap.append(placeholder, video, gifImg, formatBadge, metaBadge, noPreviewNotice);
+  // Loading overlay
+  const loadingOverlay  = el("div", "vcp-loading");
+  const loadingSpinner  = el("div", "vcp-loading-spinner");
+  const loadingLabel    = el("div", "vcp-loading-label", "Loading…");
+  const progressTrack   = el("div", "vcp-progress-track");
+  const progressBar     = el("div", "vcp-progress-bar");
+  progressTrack.appendChild(progressBar);
+  loadingOverlay.append(loadingSpinner, loadingLabel, progressTrack);
+
+  videoWrap.append(placeholder, video, gifImg, formatBadge, metaBadge, noPreviewNotice, loadingOverlay);
 
   // Controls bar
   const controls = el("div", "vcp-controls");
@@ -611,7 +697,7 @@ function createPreviewWidget(node) {
     });
   };
 
-  // ── Download ───────────────────────────────────────────────────────────────
+  // ── Download — reuse blob from cache if available ─────────────────────────
 
   downloadBtn.onclick = async () => {
     const gif = node._lastVideo;
@@ -622,32 +708,170 @@ function createPreviewWidget(node) {
     if (!name) return;
 
     try {
-      const params = new URLSearchParams({
-        filename: gif.filename,
-        subfolder: gif.subfolder || "",
-        type: gif.type || "output"
-      });
-      const url = `${api.api_base}/view?${params.toString()}`;
-
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Server returned ${res.status}`);
-
-      const blob = await res.blob();
-      const blobUrl = URL.createObjectURL(blob);
-
+      let blobUrl;
+      if (BLOB_CACHE.has(gif.filename)) {
+        blobUrl = BLOB_CACHE.get(gif.filename).blobUrl;
+      } else {
+        const params = new URLSearchParams({
+          filename: gif.filename,
+          subfolder: gif.subfolder || "",
+          type: gif.type || "output"
+        });
+        const url = `${api.api_base}/view?${params.toString()}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`Server returned ${res.status}`);
+        const blob = await res.blob();
+        blobUrl = URL.createObjectURL(blob);
+      }
       const a = document.createElement("a");
       a.href = blobUrl;
       a.download = name;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(blobUrl);
-
     } catch (err) {
       console.error("[VideoCombinePlus] Download error:", err);
       alert(`Download failed: ${err.message}`);
     }
   };
+  // Phase 1 "rendering"  — ffmpeg encoding on server  → indeterminate pulse bar
+  // Phase 2 "fetching"   — XHR downloading the file   → real byte % fill bar
+  // Phase 3 "decoding"   — browser decoding the blob  → spinner only, hides on canplay
+
+  let _currentFetchAbort = null; // AbortController for any in-flight fetch
+  let _isFetching        = false; // true while XHR is running — blocks video events from hiding overlay
+
+  function _setOverlay(label, pct, indeterminate) {
+    loadingLabel.textContent = label;
+    if (indeterminate) {
+      progressBar.classList.add("indeterminate");
+      progressBar.style.width = "0%";
+    } else {
+      progressBar.classList.remove("indeterminate");
+      progressBar.style.width = Math.min(100, pct) + "%";
+    }
+    loadingOverlay.classList.add("visible");
+  }
+
+  function showRendering() { _setOverlay("Rendering…", 0, true); }
+  function showLoading(label, pct) { _setOverlay(label, pct ?? 0, false); }
+  function hideLoading() {
+    if (_isFetching) return;           // don't hide while download is in progress
+    loadingOverlay.classList.remove("visible");
+    progressBar.classList.remove("indeterminate");
+    progressBar.style.width = "0%";
+  }
+
+  // ── Server-side render progress via WebSocket ─────────────────────────────
+  // The Python backend sends "vcp_progress" events with real ffmpeg frame counts.
+  // This listener updates the overlay while the node is rendering on the server.
+  function _onVcpProgress(e) {
+    const d = e.detail;
+    if (!d || String(d.node) !== String(node.id)) return;
+    if (_isFetching) return; // download phase has taken over, don't interfere
+    if (d.max > 0) {
+      const pct = Math.min(100, (d.value / d.max) * 100);
+      _setOverlay(d.text || `Rendering… ${Math.round(pct)}%`, pct, false);
+    } else {
+      _setOverlay(d.text || "Rendering…", 0, true);
+    }
+  }
+  api.addEventListener("vcp_progress", _onVcpProgress);
+
+  // Mid-playback stalls
+  video.addEventListener("waiting", () => { if (_isFetching || loadingOverlay.classList.contains("visible")) return; showLoading("Decoding…", 99); });
+  video.addEventListener("canplay", () => { hideLoading(); });
+  video.addEventListener("error",   () => { _isFetching = false; hideLoading(); });
+
+  // ── XHR blob fetch with real byte progress ────────────────────────────────
+  async function fetchAndPlay(gif, url, mime, autoplay) {
+    // Abort any previous in-flight fetch
+    if (_currentFetchAbort) { _currentFetchAbort.abort(); _currentFetchAbort = null; }
+    _isFetching = false; // reset from any prior run
+
+    const key = gif.filename;
+
+    // Cache hit — instant play, no download
+    if (BLOB_CACHE.has(key)) {
+      const { blobUrl } = BLOB_CACHE.get(key);
+      showLoading("Decoding…", 100);
+      video.preload = "auto";
+      video.src = blobUrl;
+      video.style.display = "block";
+      video.onloadedmetadata = () => { video.loop = isLooping; if (autoplay) video.play().catch(() => {}); };
+      return;
+    }
+
+    const controller = new AbortController();
+    _currentFetchAbort = controller;
+    _isFetching = true;
+
+    showLoading("Downloading… 0%", 0);
+
+    let response;
+    try {
+      response = await fetch(url, { signal: controller.signal });
+    } catch (e) {
+      _isFetching = false;
+      if (e.name === "AbortError") return;
+      showLoading("Fetch error ✕", 0);
+      return;
+    }
+
+    if (!response.ok) {
+      _isFetching = false;
+      showLoading(`Server error ${response.status}`, 0);
+      return;
+    }
+
+    // Read body as a stream so we get real byte progress
+    const contentLength = response.headers.get("Content-Length");
+    const total = contentLength ? parseInt(contentLength, 10) : 0;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (controller.signal.aborted) { _isFetching = false; return; }
+        chunks.push(value);
+        received += value.length;
+        if (total > 0) {
+          const pct = (received / total) * 100;
+          showLoading(`Downloading… ${Math.round(pct)}%`, pct);
+        } else {
+          const mb    = received / (1024 * 1024);
+          const fakeP = Math.min(90, mb * 2); // rough progress feel
+          showLoading(`Downloading… ${mb.toFixed(1)} MB`, fakeP);
+        }
+      }
+    } catch (e) {
+      _isFetching = false;
+      if (e.name === "AbortError") return;
+      showLoading("Read error ✕", 0);
+      return;
+    }
+
+    if (controller.signal.aborted) { _isFetching = false; return; }
+    _currentFetchAbort = null;
+
+    const blob    = new Blob(chunks, { type: mime });
+    const blobUrl = URL.createObjectURL(blob);
+    BLOB_CACHE.set(key, { blobUrl, mime });
+
+    // Download complete — switch to decoding phase, then canplay will call hideLoading()
+    _isFetching = false;
+    showLoading("Decoding…", 100);
+    video.preload = "auto";
+    video.src = blobUrl;
+    video.style.display = "block";
+    video.onloadedmetadata = () => {
+      video.loop = isLooping;
+      if (autoplay) video.play().catch(() => {});
+    };
+  }
 
   // ── Load / display logic ───────────────────────────────────────────────────
 
@@ -665,9 +889,9 @@ function createPreviewWidget(node) {
 
     const format = getFormatFromGif(gif);
     const url    = buildPreviewUrl(gif);
+    const mime   = FORMAT_MIME[format] || "video/mp4";
 
     localStorage.setItem(getStorageKey(node), JSON.stringify(gif));
-
     setFormatBadge(format);
     setMetaBadge(gif.meta_png || null);
     placeholder.style.display = "none";
@@ -676,22 +900,23 @@ function createPreviewWidget(node) {
       video.pause();
       video.style.display = "none";
       noPreviewNotice.style.display = "none";
+      hideLoading();
       gifImg.src = url + "&t=" + Date.now();
       gifImg.style.display = "block";
-
-      playBtn.disabled  = true;
-      seekBar.disabled  = true;
+      playBtn.disabled = true;
+      seekBar.disabled = true;
       timeLabel.textContent = "GIF";
       return;
     }
 
     gifImg.style.display = "none";
     gifImg.src = "";
-    playBtn.disabled  = false;
-    seekBar.disabled  = false;
+    playBtn.disabled = false;
+    seekBar.disabled = false;
 
     if (!PREVIEWABLE_FORMATS.has(format)) {
       video.style.display = "none";
+      hideLoading();
       noPreviewNotice.innerHTML = `
         <div class="vcp-no-preview-icon">📁</div>
         <div class="vcp-no-preview-title">.${format.toUpperCase()} — not previewable</div>
@@ -703,17 +928,13 @@ function createPreviewWidget(node) {
     }
 
     noPreviewNotice.style.display = "none";
+
+    // Reset video element — do NOT call video.load() here; it fires spurious
+    // canplay/emptied events on the bare element which race against fetchAndPlay
     video.pause();
     video.removeAttribute("src");
-    video.load();
 
-    video.src = url + "&t=" + Date.now();
-    video.style.display = "block";
-
-    video.onloadedmetadata = () => {
-      video.loop = isLooping;
-      if (autoplay) video.play().catch(() => {});
-    };
+    fetchAndPlay(gif, url, mime, autoplay);
   }
 
   // Restore last video on node re-open
@@ -727,7 +948,7 @@ function createPreviewWidget(node) {
     } catch {}
   }, 200);
 
-  return { container, loadVideo, video };
+  return { container, loadVideo, showRendering, video };
 }
 
 // ── ComfyUI extension registration ────────────────────────────────────────────
@@ -739,16 +960,32 @@ app.registerExtension({
     if (nodeData.name !== "VideoCombinePlus") return;
 
     nodeType.prototype.onNodeCreated = function () {
-      const { container, loadVideo, video } = createPreviewWidget(this);
+      const { container, loadVideo, showRendering, video } = createPreviewWidget(this);
       this.addDOMWidget("video_preview", "PREVIEW", container);
-      this._loadVideo = loadVideo;
-      this._videoEl   = video;
+      this._loadVideo      = loadVideo;
+      this._showRendering  = showRendering;
+      this._videoEl        = video;
+
+      // Hook the global execution pipeline via api events.
+      // "executing" fires immediately when this node starts — before any Python runs.
+      // It shows the overlay instantly; vcp_progress events then update it with real %.
+      const nodeRef = this;
+      api.addEventListener("executing", (e) => {
+        if (String(e.detail) !== String(nodeRef.id)) return;
+        if (!nodeRef._showRendering) return;
+        // Only show "Rendering…" if we're not already mid-download
+        if (!nodeRef._videoEl || !nodeRef._vcpFetching) {
+          nodeRef._showRendering();
+        }
+      });
     };
 
     nodeType.prototype.onExecuted = function (msg) {
       if (msg?.gifs?.length) {
         const gif = msg.gifs[msg.gifs.length - 1];
         this._lastVideo = gif;
+        // BLOB_CACHE must be invalidated for new outputs so we re-fetch the fresh file
+        BLOB_CACHE.delete(gif.filename);
         this._loadVideo(gif, true);
       }
     };
