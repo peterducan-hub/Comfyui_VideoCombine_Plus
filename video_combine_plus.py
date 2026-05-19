@@ -283,11 +283,29 @@ def frames_to_video(frames, fps, output_path, audio_path=None, volume=1.0, fmt="
         proc = subprocess.Popen(cmd, **popen_kw)
 
         import threading, time
-        feed_exc = [None]
+        feed_exc    = [None]
+        frames_fed  = [0]          # written by feeder, read by progress loop
+        CHUNK       = 256 * 1024   # 256 KB pipe write chunks — stays well under OS buffer
+
+        def _to_rgb24(arr):
+            if arr.dtype != np.uint8:
+                arr = (arr * 255).clip(0, 255).astype(np.uint8)
+            if arr.ndim == 2:
+                arr = np.stack([arr] * 3, axis=-1)
+            elif arr.shape[2] == 4:
+                arr = arr[:, :, :3]
+            if not arr.flags["C_CONTIGUOUS"]:
+                arr = np.ascontiguousarray(arr)
+            return arr
 
         def _feed():
             try:
-                proc.stdin.write(raw_frames)
+                for frame in frames_np:
+                    data = _to_rgb24(frame).tobytes()
+                    # Write in small chunks so the OS pipe buffer never stalls
+                    for offset in range(0, len(data), CHUNK):
+                        proc.stdin.write(data[offset:offset + CHUNK])
+                    frames_fed[0] += 1
             except Exception as e:
                 feed_exc[0] = e
             finally:
@@ -302,10 +320,13 @@ def frames_to_video(frames, fps, output_path, audio_path=None, volume=1.0, fmt="
             while feeder.is_alive() or proc.poll() is None:
                 if node_id:
                     encoded = _read_progress_file(progress_file)
-                    if encoded is not None and encoded != last_reported:
-                        last_reported = encoded
-                        _send_progress(node_id, encoded, total_encode_frames,
-                                       f"Encoding… {encoded}/{total_encode_frames} [{enc_label}]")
+                    # Fall back to feeder count if ffmpeg hasn't written progress yet
+                    display = encoded if encoded is not None else frames_fed[0]
+                    if display != last_reported:
+                        last_reported = display
+                        phase = "Encoding" if encoded is not None else "Feeding"
+                        _send_progress(node_id, display, total_encode_frames,
+                                       f"{phase}… {display}/{total_encode_frames} [{enc_label}]")
                 time.sleep(0.25)
 
             feeder.join()
@@ -338,20 +359,6 @@ def frames_to_video(frames, fps, output_path, audio_path=None, volume=1.0, fmt="
 
 
 
-
-    # ── Pre-convert all frames to a single RGB24 byte buffer ─────────────────
-    def _to_rgb24(arr):
-        if arr.dtype != np.uint8:
-            arr = (arr * 255).clip(0, 255).astype(np.uint8)
-        if arr.ndim == 2:
-            arr = np.stack([arr] * 3, axis=-1)
-        elif arr.shape[2] == 4:
-            arr = arr[:, :, :3]
-        elif not arr.flags["C_CONTIGUOUS"]:
-            arr = np.ascontiguousarray(arr)
-        return arr
-
-    raw_frames = b"".join(_to_rgb24(f).tobytes() for f in frames_np)
 
     has_audio       = audio_path and os.path.isfile(audio_path)
     audio_supported = fmt != "gif"
