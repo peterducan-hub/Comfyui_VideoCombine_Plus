@@ -123,6 +123,27 @@ if (!document.getElementById(STYLE_ID)) {
       height: 9px;
     }
 
+    /* Wrapper holding bottom-left badges (workflow + resolution) in a row */
+    .vcp-meta-row {
+      position: absolute;
+      bottom: 10px;
+      left: 10px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      pointer-events: none;
+    }
+
+    .vcp-meta-row .vcp-badge {
+      position: static;
+    }
+
+    .vcp-badge-res {
+      background: rgba(96, 165, 250, 0.12);
+      border: 1px solid rgba(96, 165, 250, 0.3);
+      color: var(--vcp-accent2);
+    }
+
     .vcp-no-preview {
       display: none;
       position: absolute;
@@ -541,6 +562,31 @@ function createPreviewWidget(node) {
   metaBadge.title = "Workflow metadata PNG was saved alongside this video";
   metaBadge.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> workflow`;
 
+  // Resolution badge — shows "WxH" right next to the workflow badge.
+  // Purely additive: reads dimensions off the existing <video>/<img> elements,
+  // does not touch any node logic or Python backend.
+  const resBadge = el("div", "vcp-badge vcp-badge-meta vcp-badge-res");
+
+  const metaRow = el("div", "vcp-meta-row");
+  metaRow.append(metaBadge, resBadge);
+
+  function updateResBadge() {
+    let w = 0, h = 0;
+    if (video.style.display !== "none" && video.videoWidth) {
+      w = video.videoWidth; h = video.videoHeight;
+    } else if (gifImg.style.display !== "none" && gifImg.naturalWidth) {
+      w = gifImg.naturalWidth; h = gifImg.naturalHeight;
+    }
+    if (w && h) {
+      resBadge.textContent = `${w}×${h}`;
+      resBadge.style.display = "flex";
+    } else {
+      resBadge.style.display = "none";
+    }
+  }
+  video.addEventListener("loadedmetadata", updateResBadge);
+  gifImg.addEventListener("load", updateResBadge);
+
   // No-preview notice
   const noPreviewNotice = el("div", "vcp-no-preview");
 
@@ -553,7 +599,7 @@ function createPreviewWidget(node) {
   progressTrack.appendChild(progressBar);
   loadingOverlay.append(loadingSpinner, loadingLabel, progressTrack);
 
-  videoWrap.append(placeholder, video, gifImg, formatBadge, metaBadge, noPreviewNotice, loadingOverlay);
+  videoWrap.append(placeholder, video, gifImg, formatBadge, metaRow, noPreviewNotice, loadingOverlay);
 
   // Controls bar
   const controls = el("div", "vcp-controls");
@@ -894,6 +940,7 @@ function createPreviewWidget(node) {
     localStorage.setItem(getStorageKey(node), JSON.stringify(gif));
     setFormatBadge(format);
     setMetaBadge(gif.meta_png || null);
+    resBadge.style.display = "none"; // hide stale resolution until new media reports its own
     placeholder.style.display = "none";
 
     if (format === "gif") {
