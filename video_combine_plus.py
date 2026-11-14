@@ -4,6 +4,7 @@ import struct
 import subprocess
 import tempfile
 import shutil
+from collections.abc import Mapping
 import numpy as np
 import folder_paths
 
@@ -85,7 +86,7 @@ def extract_audio_to_wav(audio, tmp_dir):
             return p
         return None
 
-    if isinstance(audio, dict):
+    if isinstance(audio, Mapping):
         if "path" in audio and isinstance(audio["path"], str):
             p = audio["path"]
             if os.path.isfile(p):
